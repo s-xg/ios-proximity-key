@@ -107,7 +107,8 @@ final class ProximityKeyModel: NSObject, ObservableObject {
         log("扫描中（\(reason)）")
     }
 
-    /// 用户手动重扫，替代「关掉开关再打开」
+    /// 用户手动重扫，替代「关掉开关再打开」。
+    /// 重要：已经连着的时候绝不能 cancel——那会让板子判定「人走了」，15 秒后自动锁车。
     func forceRescan() {
         guard enabled else {
             lastEvent = "请先打开「启用接近判定」"
@@ -117,8 +118,15 @@ final class ProximityKeyModel: NSObject, ObservableObject {
             lastEvent = "蓝牙未就绪：\(bluetoothState)"
             return
         }
-        if let current = target, current.state != .disconnected {
-            central.cancelPeripheralConnection(current)
+        if let current = target, current.state == .connected {
+            connected = true
+            lastEvent = "已连接并认证"
+            log("链路已连接，无需重新扫描")
+            return
+        }
+        if let current = target, current.state == .connecting {
+            log("正在连接中，稍候")
+            return
         }
         target = nil
         lastConnectAttempt = .distantPast
@@ -143,6 +151,12 @@ final class ProximityKeyModel: NSObject, ObservableObject {
     func appDidBecomeActive() {
         guard enabled else { return }
         startWatchdog()
+        // 先以系统真实状态校准，避免恢复会话后界面一直挂「未连接」
+        if let current = target, current.state == .connected {
+            connected = true
+            lastEvent = "已连接"
+            return
+        }
         guard !connected else { return }
         restartScan(reason: "回到前台")
     }
@@ -158,7 +172,25 @@ final class ProximityKeyModel: NSObject, ObservableObject {
 
     private func watchdogTick() {
         let now = Date()
-        guard enabled, central.state == .poweredOn, !connected else { return }
+        guard enabled, central.state == .poweredOn else { return }
+
+        // 以系统真实链路状态为准，纠正 UI（恢复会话后最容易出现两者不一致）
+        if let current = target {
+            if current.state == .connected {
+                if !connected {
+                    connected = true
+                    lastEvent = "已连接"
+                    log("状态校准：链路实际已连接")
+                }
+                return
+            }
+            if connected {
+                connected = false
+                log("状态校准：链路实际已断开")
+            }
+        } else if connected {
+            connected = false
+        }
 
         // 卡在 connecting 超过 15 秒：取消掉重来，否则会一直占着 target
         if let current = target, current.state == .connecting,
@@ -219,17 +251,34 @@ extension ProximityKeyModel: CBCentralManagerDelegate {
         }
     }
 
-    /// 系统在 App 未运行时恢复 BLE 会话时回调，必须在这里把 peripheral 接回来
+    /// 系统在 App 未运行时恢复 BLE 会话时回调，必须在这里把 peripheral 接回来。
+    /// 注意：系统恢复一个**已经连上**的 peripheral 时不会再发 didConnect，
+    /// 所以必须自己按 peripheral.state 把 UI 状态补齐，否则界面会一直显示「未连接」。
     func centralManager(_ central: CBCentralManager, willRestoreState dict: [String: Any]) {
-        if let peripherals = dict[CBCentralManagerRestoredStatePeripheralsKey] as? [CBPeripheral],
-           let first = peripherals.first {
-            target = first
-            first.delegate = self
-            log("系统恢复会话：\(first.identifier.uuidString)")
-        }
         if let services = dict[CBCentralManagerRestoredStateScanServicesKey] as? [CBUUID],
            !services.isEmpty {
             log("系统恢复扫描服务：\(services.map { $0.uuidString }.joined(separator: ","))")
+        }
+        guard let peripherals = dict[CBCentralManagerRestoredStatePeripheralsKey] as? [CBPeripheral],
+              let first = peripherals.first else { return }
+
+        target = first
+        first.delegate = self
+
+        switch first.state {
+        case .connected:
+            connected = true
+            lastEvent = "已恢复连接"
+            log("系统恢复会话：链路已连接 \(first.identifier.uuidString)")
+            // 不会重发 didConnect，服务发现要自己补上（顺带完成认证写入）
+            first.discoverServices([Self.serviceUUID])
+        case .connecting:
+            lastEvent = "正在重连"
+            log("系统恢复会话：连接中 \(first.identifier.uuidString)")
+        default:
+            lastEvent = "未连接"
+            log("系统恢复会话：恢复时未连接，重新扫描")
+            if enabled { restartScan(reason: "恢复会话时未连接") }
         }
     }
 
