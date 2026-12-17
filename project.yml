@@ -2,8 +2,18 @@ name: ProximityKey
 options:
   bundleIdPrefix: dev.sxg
   deploymentTarget:
-    iOS: "15.0"
+    iOS: "16.0"
   createIntermediateGroups: true
+
+schemes:
+  ProximityKey:
+    build:
+      targets:
+        ProximityKey: all
+    run:
+      config: Release
+    archive:
+      config: Release
 
 targets:
   ProximityKey:
