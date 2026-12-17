@@ -8,6 +8,10 @@ import Combine
 /// 关键点：iOS 对 central 角色的后台限制远比 peripheral 宽松，
 /// 声明 `bluetooth-central` 后台模式后，锁屏、切后台都能继续扫描并被 BLE 事件唤醒。
 /// 唯一会彻底失效的情况是用户从后台把 App 上滑划掉。
+///
+/// 2026-12-17 修复：扫描会话会「假活」——`isScanning` 仍为 true，但系统已经不再投递发现事件，
+/// 表现为「信号停在旧值、一直未连接，关掉再打开开关才能连」。这里加了看门狗、断开/失败后强制
+/// 重启扫描、回到前台重扫，并打开 allowDuplicates 让前台能持续拿到 RSSI。
 final class ProximityKeyModel: NSObject, ObservableObject {
 
     /// 与板子约定的私有服务 UUID（NUS 风格，NimBLE 侧容易实现）
@@ -24,10 +28,14 @@ final class ProximityKeyModel: NSObject, ObservableObject {
     private var target: CBPeripheral?
     private var authCharacteristic: CBCharacteristic?
     private var lastConnectAttempt = Date.distantPast
+    private var lastDiscoverAt = Date.distantPast
+    private var watchdog: Timer?
+    private var lastRestartAt = Date.distantPast
 
     @Published private(set) var bluetoothState = "未知"
     @Published private(set) var connected = false
     @Published private(set) var lastRSSI: Int?
+    @Published private(set) var lastSeenAt: Date?
     @Published private(set) var lastEvent = "尚未开始"
     @Published private(set) var logs: [LogEntry] = []
 
@@ -35,7 +43,7 @@ final class ProximityKeyModel: NSObject, ObservableObject {
         didSet {
             UserDefaults.standard.set(enabled, forKey: Self.kEnabled)
             if enabled {
-                startScan()
+                startScan(reason: "开关打开")
             } else {
                 stopScanAndDisconnect()
             }
@@ -50,10 +58,17 @@ final class ProximityKeyModel: NSObject, ObservableObject {
         didSet { UserDefaults.standard.set(secret, forKey: Self.kSecret) }
     }
 
+    var lastSeenText: String {
+        guard let date = lastSeenAt else { return "—" }
+        let formatter = DateFormatter()
+        formatter.dateFormat = "HH:mm:ss"
+        return formatter.string(from: date)
+    }
+
     override init() {
         let defaults = UserDefaults.standard
         if defaults.object(forKey: Self.kThreshold) == nil {
-            defaults.set(-70, forKey: Self.kThreshold)
+            defaults.set(-82, forKey: Self.kThreshold)
         }
         enabled = defaults.bool(forKey: Self.kEnabled)
         threshold = defaults.integer(forKey: Self.kThreshold)
@@ -71,17 +86,48 @@ final class ProximityKeyModel: NSObject, ObservableObject {
 
     // MARK: - 扫描控制
 
-    func startScan() {
-        guard central.state == .poweredOn else { return }
-        guard !central.isScanning else { return }
+    func startScan(reason: String) {
+        guard enabled, central.state == .poweredOn else { return }
+        restartScan(reason: reason)
+        startWatchdog()
+    }
+
+    /// 强制重启扫描会话。系统会让 `isScanning` 停留在 true 但不再投递发现事件，
+    /// 所以必须真的 stopScan 之后再 scan，才能拿到新一轮的发现回调。
+    private func restartScan(reason: String) {
+        guard enabled, central.state == .poweredOn else { return }
+        if central.isScanning { central.stopScan() }
         central.scanForPeripherals(
             withServices: [Self.serviceUUID],
-            options: [CBCentralManagerScanOptionAllowDuplicatesKey: false]
+            // 前台要持续拿 RSSI，否则同一设备只会回调一次，之后信号永远停在旧值
+            options: [CBCentralManagerScanOptionAllowDuplicatesKey: true]
         )
-        log("开始扫描 \(Self.serviceUUID.uuidString)")
+        lastRestartAt = Date()
+        lastEvent = "扫描中"
+        log("扫描中（\(reason)）")
+    }
+
+    /// 用户手动重扫，替代「关掉开关再打开」
+    func forceRescan() {
+        guard enabled else {
+            lastEvent = "请先打开「启用接近判定」"
+            return
+        }
+        guard central.state == .poweredOn else {
+            lastEvent = "蓝牙未就绪：\(bluetoothState)"
+            return
+        }
+        if let current = target, current.state != .disconnected {
+            central.cancelPeripheralConnection(current)
+        }
+        target = nil
+        lastConnectAttempt = .distantPast
+        restartScan(reason: "手动重新扫描")
     }
 
     func stopScanAndDisconnect() {
+        watchdog?.invalidate()
+        watchdog = nil
         if central.isScanning { central.stopScan() }
         if let peripheral = target, peripheral.state != .disconnected {
             central.cancelPeripheralConnection(peripheral)
@@ -91,6 +137,49 @@ final class ProximityKeyModel: NSObject, ObservableObject {
         connected = false
         lastEvent = "已停用"
         log("已停止扫描并断开")
+    }
+
+    /// 回到前台时调用：前台的扫描里程远好于后台，重扫一次能立刻拿到新鲜信号
+    func appDidBecomeActive() {
+        guard enabled else { return }
+        startWatchdog()
+        guard !connected else { return }
+        restartScan(reason: "回到前台")
+    }
+
+    // MARK: - 看门狗
+
+    private func startWatchdog() {
+        guard watchdog == nil else { return }
+        watchdog = Timer.scheduledTimer(withTimeInterval: 20, repeats: true) { [weak self] _ in
+            self?.watchdogTick()
+        }
+    }
+
+    private func watchdogTick() {
+        let now = Date()
+        guard enabled, central.state == .poweredOn, !connected else { return }
+
+        // 卡在 connecting 超过 15 秒：取消掉重来，否则会一直占着 target
+        if let current = target, current.state == .connecting,
+           now.timeIntervalSince(lastConnectAttempt) > 15 {
+            log("连接超时，取消并重新扫描")
+            central.cancelPeripheralConnection(current)
+            target = nil
+            lastConnectAttempt = now
+            restartScan(reason: "连接超时后重扫")
+            return
+        }
+
+        // 扫描标志还是 true，但早就没有发现事件：这就是「假活」，只能硬重启
+        if !central.isScanning {
+            restartScan(reason: "看门狗·扫描已停")
+            return
+        }
+        if now.timeIntervalSince(lastDiscoverAt) > 45,
+           now.timeIntervalSince(lastRestartAt) > 30 {
+            restartScan(reason: "看门狗·45 秒无广播")
+        }
     }
 
     // MARK: - 日志
@@ -126,7 +215,7 @@ extension ProximityKeyModel: CBCentralManagerDelegate {
         log("蓝牙状态：\(bluetoothState)")
 
         if central.state == .poweredOn && enabled {
-            startScan()
+            startScan(reason: "蓝牙就绪")
         }
     }
 
@@ -151,7 +240,15 @@ extension ProximityKeyModel: CBCentralManagerDelegate {
         guard enabled else { return }
 
         let rssi = RSSI.intValue
-        lastRSSI = rssi
+        lastDiscoverAt = Date()
+
+        // 广播频率很高，RSSI 抖动 1~2 dB 没必要刷新 UI；时间戳也按 2 秒节流
+        if lastRSSI == nil || abs((lastRSSI ?? 0) - rssi) >= 3 {
+            lastRSSI = rssi
+        }
+        if lastSeenAt == nil || Date().timeIntervalSince(lastSeenAt!) >= 2 {
+            lastSeenAt = Date()
+        }
 
         // 广播能传几十米，必须靠门限判断真实远近，否则人在小区门口就解锁了
         guard rssi >= threshold else { return }
@@ -170,6 +267,8 @@ extension ProximityKeyModel: CBCentralManagerDelegate {
         connected = true
         lastEvent = "已连接，等待认证"
         log("已连接 \(peripheral.identifier.uuidString)")
+        // 连上就停扫，省电，也避免重复发现把自己从连接里拽出来
+        if central.isScanning { central.stopScan() }
         peripheral.discoverServices([Self.serviceUUID])
     }
 
@@ -178,7 +277,7 @@ extension ProximityKeyModel: CBCentralManagerDelegate {
         log("连接失败：\(error?.localizedDescription ?? "未知原因")")
         target = nil
         lastConnectAttempt = Date()
-        if enabled { startScan() }
+        if enabled { restartScan(reason: "连接失败后重扫") }
     }
 
     func centralManager(_ central: CBCentralManager,
@@ -187,8 +286,10 @@ extension ProximityKeyModel: CBCentralManagerDelegate {
         target = nil
         authCharacteristic = nil
         lastEvent = "连接断开（推定已远离）"
+        lastConnectAttempt = Date()
         log("断开：\(error?.localizedDescription ?? "正常断开")")
-        if enabled { startScan() }
+        // 断开后必须真正重启扫描，否则会一直停在「未连接」等人手动切开关
+        if enabled { restartScan(reason: "断开后重扫") }
     }
 }
 

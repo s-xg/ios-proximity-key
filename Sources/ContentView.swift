@@ -42,7 +42,14 @@ struct ContentView: View {
                     statusRow("连接", model.connected ? "已连接" : "未连接",
                               tone: model.connected ? .green : .secondary)
                     statusRow("最近信号", model.lastRSSI.map { "\($0) dBm" } ?? "—")
+                    statusRow("最近收到", model.lastSeenText)
                     statusRow("事件", model.lastEvent)
+                }
+
+                Section {
+                    Button("立即重新扫描") { model.forceRescan() }
+                } footer: {
+                    Text("扫描会话有时会假死：信号和日志都停在旧值、一直显示未连接。以前要关掉再打开上面的开关，现在点这里即可。回到前台时 App 也会自动重扫。")
                 }
 
                 Section {
