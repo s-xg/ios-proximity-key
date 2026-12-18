@@ -170,7 +170,10 @@ struct BoardConfigView: View {
         }
         .navigationTitle("板子设置")
         .navigationBarTitleDisplayMode(.inline)
-        .onAppear { syncFromBoard() }
+        .onAppear {
+            model.ensureReady(reason: "打开板子设置")
+            syncFromBoard()
+        }
         .onChange(of: model.boardParams) { _ in syncFromBoard() }
         .alert("恢复板子默认值？", isPresented: $confirmReset) {
             Button("取消", role: .cancel) {}

@@ -36,6 +36,7 @@ final class ProximityKeyModel: NSObject, ObservableObject {
     private var watchdog: Timer?
     private var sampler: Timer?
     private var lastRestartAt = Date.distantPast
+    private var lastEnsureAt = Date.distantPast
     private var stateReads = 0
 
     @Published private(set) var bluetoothState = "未知"
@@ -138,8 +139,9 @@ final class ProximityKeyModel: NSObject, ObservableObject {
         }
         if let current = target, current.state == .connected {
             connected = true
-            lastEvent = "已连接并认证"
+            lastEvent = "已连接"
             log("链路已连接，无需重新扫描")
+            ensureReady(reason: "手动重新扫描")
             return
         }
         if let current = target, current.state == .connecting {
@@ -173,12 +175,54 @@ final class ProximityKeyModel: NSObject, ObservableObject {
         startWatchdog()
         if let current = target, current.state == .connected {
             connected = true
-            lastEvent = "已连接"
-            refreshBoard()
+            lastEvent = isAuthorized ? "已连接并认证" : "已连接，等待认证"
+            ensureReady(reason: "回到前台")
             return
         }
         guard !connected else { return }
         restartScan(reason: "回到前台")
+    }
+
+    // MARK: - 会话补齐
+
+    /// App 被系统在后台重启后，CoreBluetooth 会「恢复」一条已建立的链路，
+    /// 但新进程里没有任何特征引用，也不会再收到 didConnect。
+    /// 这里把 发现服务 → 认证 → 读参数 整条链补齐，任何时机都可反复调用（幂等）。
+    func ensureReady(reason: String) {
+        guard let peripheral = target, peripheral.state == .connected else { return }
+        connected = true
+
+        if authCharacteristic == nil || cfgCharacteristic == nil {
+            guard Date().timeIntervalSince(lastEnsureAt) > 3 else { return }
+            lastEnsureAt = Date()
+            log("补齐会话（\(reason)）：重新发现服务")
+            peripheral.discoverServices([Self.serviceUUID])
+            return
+        }
+
+        if !isAuthorized {
+            guard Date().timeIntervalSince(lastEnsureAt) > 3 else { return }
+            lastEnsureAt = Date()
+            writeAuth(peripheral)
+            refreshBoard()
+        } else {
+            refreshBoard()
+        }
+    }
+
+    /// 把预共享密钥写到认证特征
+    private func writeAuth(_ peripheral: CBPeripheral) {
+        guard let characteristic = authCharacteristic else {
+            log("无认证特征，跳过认证")
+            return
+        }
+        guard let data = secret.data(using: .utf8), !data.isEmpty else {
+            log("未配置预共享密钥，跳过认证")
+            lastEvent = "已连接（未配置密钥）"
+            return
+        }
+        peripheral.writeValue(data, for: characteristic, type: .withResponse)
+        log("已写入认证密钥（\(data.count) 字节）")
     }
 
     // MARK: - 板子交互
@@ -291,11 +335,16 @@ final class ProximityKeyModel: NSObject, ObservableObject {
     private func startSampler() {
         guard sampler == nil else { return }
         sampler = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
-            guard let self, let rssi = self.lastRSSI, self.connected else { return }
-            self.samples.append(Sample(at: Date(), rssi: rssi))
-            if self.samples.count > 300 {
-                self.samples.removeFirst(self.samples.count - 300)
-            }
+            guard let self, self.connected else { return }
+            // 连接建立后收不到广播，只能主动读连接态 RSSI，否则数值会一直冻结
+            self.target?.readRSSI()
+        }
+    }
+
+    private func recordSample(_ rssi: Int) {
+        samples.append(Sample(at: Date(), rssi: rssi))
+        if samples.count > 300 {
+            samples.removeFirst(samples.count - 300)
         }
     }
 
@@ -401,6 +450,10 @@ final class ProximityKeyModel: NSObject, ObservableObject {
                     lastEvent = "已连接"
                     log("状态校准：链路实际已连接")
                 }
+                // 链路在但会话没补齐（特征丢失 / 未认证），自动自愈
+                if authCharacteristic == nil || cfgCharacteristic == nil || !isAuthorized {
+                    ensureReady(reason: "看门狗")
+                }
                 return
             }
             if connected {
@@ -483,8 +536,11 @@ extension ProximityKeyModel: CBCentralManagerDelegate {
             connected = true
             lastEvent = "已恢复连接"
             log("系统恢复会话：链路已连接 \(first.identifier.uuidString)")
-            first.discoverServices([Self.serviceUUID])
             startSampler()
+            // 恢复回调里立刻 discoverServices 有时会被丢弃，延后一拍更稳。
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                self?.ensureReady(reason: "系统恢复会话")
+            }
         case .connecting:
             lastEvent = "正在重连"
             log("系统恢复会话：连接中 \(first.identifier.uuidString)")
@@ -504,15 +560,13 @@ extension ProximityKeyModel: CBCentralManagerDelegate {
         let rssi = RSSI.intValue
         lastDiscoverAt = Date()
 
-        if lastRSSI == nil || abs((lastRSSI ?? 0) - rssi) >= 3 {
-            lastRSSI = rssi
-        }
+        // 已经连着就交给 readRSSI 更新连接态信号，不要重复发起连接
+        if let current = target, current.state != .disconnected { return }
+
+        lastRSSI = rssi
         if lastSeenAt == nil || Date().timeIntervalSince(lastSeenAt!) >= 2 {
             lastSeenAt = Date()
         }
-
-        // 已经连着就只更新信号，不要重复发起连接
-        if let current = target, current.state != .disconnected { return }
 
         guard rssi >= threshold else { return }
         guard Date().timeIntervalSince(lastConnectAttempt) > 3 else { return }
@@ -587,19 +641,21 @@ extension ProximityKeyModel: CBPeripheralDelegate {
         stateCharacteristic = characteristics.first { $0.uuid == Self.stateUUID }
         log("特征就绪：认证 \(authCharacteristic != nil ? "有" : "无")／参数 \(cfgCharacteristic != nil ? "有" : "无")／状态 \(stateCharacteristic != nil ? "有" : "无")")
 
-        guard let characteristic = authCharacteristic else {
-            lastEvent = "已连接（无认证特征，仅凭连接触发）"
+        guard authCharacteristic != nil else {
+            lastEvent = "已连接（无认证特征）"
             log("目标服务内没有认证特征，跳过认证")
             return
         }
+        writeAuth(peripheral)
+    }
 
-        guard let data = secret.data(using: .utf8), !data.isEmpty else {
-            lastEvent = "已连接（未配置密钥，跳过认证）"
-            log("未配置预共享密钥，跳过认证")
-            return
-        }
-        peripheral.writeValue(data, for: characteristic, type: .withResponse)
-        log("已写入认证密钥（\(data.count) 字节）")
+    func peripheral(_ peripheral: CBPeripheral, didReadRSSI RSSI: NSNumber, error: Error?) {
+        guard error == nil, peripheral.state == .connected else { return }
+        let rssi = RSSI.intValue
+        guard rssi < 0 else { return }
+        lastRSSI = rssi
+        lastSeenAt = Date()
+        recordSample(rssi)
     }
 
     func peripheral(_ peripheral: CBPeripheral,
