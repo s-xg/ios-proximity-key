@@ -56,6 +56,8 @@ final class ProximityKeyModel: NSObject, ObservableObject {
     @Published private(set) var boardStatus: [String: String] = [:]
     /// 板子事件流（EV 毫秒 内容）
     @Published private(set) var boardEvents: [String] = []
+    /// 板子自记的信号轨迹（TR 相对毫秒 rssi flag），500 ms 一格，最多 180 格 ≈ 90 秒
+    @Published private(set) var trace: [TracePoint] = []
     /// 连接期间的 RSSI 采样（每秒一条，最多 300 条）
     @Published private(set) var samples: [Sample] = []
 
@@ -284,6 +286,7 @@ final class ProximityKeyModel: NSObject, ObservableObject {
         guard let peripheral = target, let characteristic = stateCharacteristic,
               peripheral.state == .connected else { return }
         boardEvents.removeAll()
+        trace.removeAll()
         stateReads = 0
         peripheral.readValue(for: characteristic)
     }
@@ -357,7 +360,7 @@ final class ProximityKeyModel: NSObject, ObservableObject {
     private func handleStateLine(_ raw: String, peripheral: CBPeripheral) {
         let line = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if line == "END" {
-            log("板子事件拉取完成（\(boardEvents.count) 条）")
+            log("板子事件拉取完成（\(boardEvents.count) 条，轨迹 \(trace.count) 格）")
             return
         }
         if line.hasPrefix("ST") {
@@ -368,9 +371,15 @@ final class ProximityKeyModel: NSObject, ObservableObject {
             if boardEvents.count > 200 {
                 boardEvents.removeFirst(boardEvents.count - 200)
             }
+        } else if line.hasPrefix("TR") {
+            let parts = line.split(separator: " ")
+            if parts.count >= 4,
+               let rel = Int(parts[1]), let value = Int(parts[2]), let flag = Int(parts[3]) {
+                trace.append(TracePoint(relMs: rel, rssi: value, flag: flag))
+            }
         }
         stateReads += 1
-        if stateReads < 80, let characteristic = stateCharacteristic {
+        if stateReads < 320, let characteristic = stateCharacteristic {
             peripheral.readValue(for: characteristic)
         }
     }
@@ -466,6 +475,16 @@ final class ProximityKeyModel: NSObject, ObservableObject {
             text += "\(logFormatter.string(from: entry.at)) \(entry.text)\n"
         }
 
+        text += "\n==== 板子自记信号轨迹（500 ms 一格，不依赖手机亮屏）====\n"
+        for point in trace {
+            let sec = Double(point.relMs) / 1000.0
+            var marks: [String] = []
+            if point.reachedUnlock { marks.append("达标") }
+            if point.opened { marks.append("已开") }
+            if point.triggeredLock { marks.append("锁车") }
+            text += String(format: "%6.1fs  %4d dBm  %@\n", sec, point.rssi, marks.joined(separator: "/"))
+        }
+
         do {
             try text.write(to: url, atomically: true, encoding: .utf8)
             return url
@@ -543,6 +562,19 @@ struct Sample: Identifiable {
     let id = UUID()
     let at: Date
     let rssi: Int
+}
+
+/// 板子记下的一格信号：手机在兜里、屏幕黑着时唯一能拿到的真实数据
+struct TracePoint: Identifiable {
+    let id = UUID()
+    let relMs: Int
+    let rssi: Int
+    let flag: Int
+
+    /// bit0 达到解锁阈值，bit1 已开锁，bit2 本次触发锁车
+    var reachedUnlock: Bool { flag & 0x01 != 0 }
+    var opened: Bool { flag & 0x02 != 0 }
+    var triggeredLock: Bool { flag & 0x04 != 0 }
 }
 
 // MARK: - CBCentralManagerDelegate

@@ -195,6 +195,39 @@ struct BoardConfigView: View {
                 Text("只有主钥匙能增删授权，被授权的手机只能解锁、不能管理，也看不到别人的密钥。授权上限 4 把。删除后对方手机下次连接会被拒绝。")
             }
 
+            Section {
+                if model.trace.isEmpty {
+                    Text("还没有轨迹。板子只在「有人靠近并通过认证」之后才开始记录，人一走远或断开就停。")
+                        .font(.footnote)
+                        .foregroundColor(.secondary)
+                } else {
+                    row("格数", "\(model.trace.count) 格 / \(traceSpanSec) 秒")
+                    row("最强 / 最弱", "\(traceMax) / \(traceMin) dBm")
+                    row("达标格数", "\(model.trace.filter { $0.reachedUnlock }.count) 格")
+                    ForEach(Array(model.trace.suffix(30))) { point in
+                        HStack {
+                            Text(String(format: "%5.1fs", Double(point.relMs) / 1000.0))
+                                .monospacedDigit()
+                            Spacer()
+                            Text("\(point.rssi) dBm")
+                                .monospacedDigit()
+                                .foregroundColor(point.rssi >= unlockRSSI ? .green : .secondary)
+                            Text(traceMarks(point))
+                                .font(.caption2)
+                                .foregroundColor(point.triggeredLock ? .orange : .blue)
+                                .frame(width: 54, alignment: .trailing)
+                        }
+                        .font(.caption)
+                    }
+                }
+                Button("重新拉取板子轨迹") { model.drainBoardEvents() }
+                    .disabled(!model.connected)
+            } header: {
+                Text("板子自记信号轨迹（手机上滑兜里那趟的真实数据）")
+            } footer: {
+                Text("这是板子自己每 500 ms 记一格的连接信号，不依赖手机亮屏、也不受你把手机掏出来这个动作影响。只保留最近 180 格（约 90 秒）。")
+            }
+
             if !model.boardEvents.isEmpty {
                 Section("板子最近事件") {
                     ForEach(Array(model.boardEvents.suffix(40).enumerated()), id: \.offset) { _, line in
@@ -247,6 +280,21 @@ struct BoardConfigView: View {
 
     private var openText: String {
         model.boardStatus["opened"] == "1" ? "已自动开锁" : "待命中，等人靠近"
+    }
+
+    private var traceSpanSec: Int {
+        guard let last = model.trace.last else { return 0 }
+        return last.relMs / 1000
+    }
+
+    private var traceMax: Int { model.trace.map(\.rssi).max() ?? 0 }
+    private var traceMin: Int { model.trace.map(\.rssi).min() ?? 0 }
+
+    private func traceMarks(_ point: TracePoint) -> String {
+        if point.triggeredLock { return "锁车" }
+        if point.opened { return "已开" }
+        if point.reachedUnlock { return "够近" }
+        return ""
     }
 
     private func syncFromBoard() {
