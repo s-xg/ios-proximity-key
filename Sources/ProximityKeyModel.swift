@@ -9,15 +9,17 @@ import Combine
 /// 声明 `bluetooth-central` 后台模式后，锁屏、切后台都能继续扫描并被 BLE 事件唤醒。
 /// 唯一会彻底失效的情况是用户从后台把 App 上滑划掉。
 ///
-/// 2026-12-17 修复：扫描会话会「假活」——`isScanning` 仍为 true，但系统已经不再投递发现事件，
-/// 表现为「信号停在旧值、一直未连接，关掉再打开开关才能连」。这里加了看门狗、断开/失败后强制
-/// 重启扫描、回到前台重扫，并打开 allowDuplicates 让前台能持续拿到 RSSI。
+/// v6 起：板子参数、状态、事件、钥匙授权全部通过 BLE 特征在线读写，不用再刷固件。
 final class ProximityKeyModel: NSObject, ObservableObject {
 
     /// 与板子约定的私有服务 UUID（NUS 风格，NimBLE 侧容易实现）
     static let serviceUUID = CBUUID(string: "6E400001-B5A3-F393-E0A9-E50E24DCCA9E")
     /// 认证特征：连上后写入预共享密钥，板子校验通过才执行动作
     static let authUUID = CBUUID(string: "6E400002-B5A3-F393-E0A9-E50E24DCCA9E")
+    /// 参数与命令：读明文参数；写参数/临时禁用/钥匙授权
+    static let cfgUUID = CBUUID(string: "6E400003-B5A3-F393-E0A9-E50E24DCCA9E")
+    /// 状态与事件：读一次给一条，读到 END
+    static let stateUUID = CBUUID(string: "6E400004-B5A3-F393-E0A9-E50E24DCCA9E")
 
     private static let restoreID = "dev.sxg.proximitykey.central"
     private static let kEnabled = "enabled"
@@ -27,10 +29,14 @@ final class ProximityKeyModel: NSObject, ObservableObject {
     private var central: CBCentralManager!
     private var target: CBPeripheral?
     private var authCharacteristic: CBCharacteristic?
+    private var cfgCharacteristic: CBCharacteristic?
+    private var stateCharacteristic: CBCharacteristic?
     private var lastConnectAttempt = Date.distantPast
     private var lastDiscoverAt = Date.distantPast
     private var watchdog: Timer?
+    private var sampler: Timer?
     private var lastRestartAt = Date.distantPast
+    private var stateReads = 0
 
     @Published private(set) var bluetoothState = "未知"
     @Published private(set) var connected = false
@@ -38,6 +44,16 @@ final class ProximityKeyModel: NSObject, ObservableObject {
     @Published private(set) var lastSeenAt: Date?
     @Published private(set) var lastEvent = "尚未开始"
     @Published private(set) var logs: [LogEntry] = []
+
+    /// 板子参数（v=2;grace=5000;...）
+    @Published private(set) var boardParams: [String: String] = [:]
+    /// 板子状态行（ST fw=... lock=ok ...）
+    @Published private(set) var boardStatusLine = ""
+    @Published private(set) var boardStatus: [String: String] = [:]
+    /// 板子事件流（EV 毫秒 内容）
+    @Published private(set) var boardEvents: [String] = []
+    /// 连接期间的 RSSI 采样（每秒一条，最多 300 条）
+    @Published private(set) var samples: [Sample] = []
 
     @Published var enabled: Bool {
         didSet {
@@ -65,6 +81,14 @@ final class ProximityKeyModel: NSObject, ObservableObject {
         return formatter.string(from: date)
     }
 
+    var isAuthorized: Bool { boardStatus["auth"] == "1" }
+
+    func keySlotOccupied(_ slot: Int) -> Bool {
+        guard let bits = boardParams["tok"], bits.count >= 4 else { return false }
+        let index = bits.index(bits.startIndex, offsetBy: slot)
+        return bits[index] == "1"
+    }
+
     override init() {
         let defaults = UserDefaults.standard
         if defaults.object(forKey: Self.kThreshold) == nil {
@@ -75,7 +99,6 @@ final class ProximityKeyModel: NSObject, ObservableObject {
         secret = defaults.string(forKey: Self.kSecret) ?? ""
         super.init()
 
-        // 带 restore identifier 构造，系统才允许在 App 被回收甚至重启后恢复 BLE 会话
         central = CBCentralManager(
             delegate: self,
             queue: .main,
@@ -92,14 +115,11 @@ final class ProximityKeyModel: NSObject, ObservableObject {
         startWatchdog()
     }
 
-    /// 强制重启扫描会话。系统会让 `isScanning` 停留在 true 但不再投递发现事件，
-    /// 所以必须真的 stopScan 之后再 scan，才能拿到新一轮的发现回调。
     private func restartScan(reason: String) {
         guard enabled, central.state == .poweredOn else { return }
         if central.isScanning { central.stopScan() }
         central.scanForPeripherals(
             withServices: [Self.serviceUUID],
-            // 前台要持续拿 RSSI，否则同一设备只会回调一次，之后信号永远停在旧值
             options: [CBCentralManagerScanOptionAllowDuplicatesKey: true]
         )
         lastRestartAt = Date()
@@ -107,8 +127,6 @@ final class ProximityKeyModel: NSObject, ObservableObject {
         log("扫描中（\(reason)）")
     }
 
-    /// 用户手动重扫，替代「关掉开关再打开」。
-    /// 重要：已经连着的时候绝不能 cancel——那会让板子判定「人走了」，15 秒后自动锁车。
     func forceRescan() {
         guard enabled else {
             lastEvent = "请先打开「启用接近判定」"
@@ -136,29 +154,231 @@ final class ProximityKeyModel: NSObject, ObservableObject {
     func stopScanAndDisconnect() {
         watchdog?.invalidate()
         watchdog = nil
+        stopSampler()
         if central.isScanning { central.stopScan() }
         if let peripheral = target, peripheral.state != .disconnected {
             central.cancelPeripheralConnection(peripheral)
         }
         target = nil
         authCharacteristic = nil
+        cfgCharacteristic = nil
+        stateCharacteristic = nil
         connected = false
         lastEvent = "已停用"
         log("已停止扫描并断开")
     }
 
-    /// 回到前台时调用：前台的扫描里程远好于后台，重扫一次能立刻拿到新鲜信号
     func appDidBecomeActive() {
         guard enabled else { return }
         startWatchdog()
-        // 先以系统真实状态校准，避免恢复会话后界面一直挂「未连接」
         if let current = target, current.state == .connected {
             connected = true
             lastEvent = "已连接"
+            refreshBoard()
             return
         }
         guard !connected else { return }
         restartScan(reason: "回到前台")
+    }
+
+    // MARK: - 板子交互
+
+    /// 读一次参数特征
+    func refreshBoard() {
+        guard let peripheral = target, let characteristic = cfgCharacteristic,
+              peripheral.state == .connected else { return }
+        peripheral.readValue(for: characteristic)
+    }
+
+    /// 从状态特征逐条拉事件，读到 END 为止
+    func drainBoardEvents() {
+        guard let peripheral = target, let characteristic = stateCharacteristic,
+              peripheral.state == .connected else { return }
+        boardEvents.removeAll()
+        stateReads = 0
+        peripheral.readValue(for: characteristic)
+    }
+
+    /// 下发任意 "k=v;k=v" 命令
+    func writeConfig(_ command: String) {
+        guard let peripheral = target, let characteristic = cfgCharacteristic,
+              peripheral.state == .connected else {
+            log("下发失败：链路未连接")
+            return
+        }
+        guard let data = command.data(using: .utf8) else { return }
+        peripheral.writeValue(data, for: characteristic, type: .withResponse)
+        log("下发 → \(command)")
+    }
+
+    func setHold(mode: String, minutes: Int) {
+        if mode == "0" {
+            writeConfig("hold=0")
+        } else {
+            writeConfig("hold=\(mode):\(minutes * 60)")
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { self.refreshBoard() }
+    }
+
+    func addKey(slot: Int, value: String) {
+        writeConfig("tok\(slot)=\(value)")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { self.refreshBoard() }
+    }
+
+    func removeKey(slot: Int) {
+        writeConfig("tok\(slot)=-")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { self.refreshBoard() }
+    }
+
+    func restoreDefaults() {
+        writeConfig("reset=1")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { self.refreshBoard() }
+    }
+
+    // MARK: - 解析
+
+    private func parseParams(_ text: String) -> [String: String] {
+        var dict: [String: String] = [:]
+        for part in text.split(separator: ";") {
+            let kv = part.split(separator: "=", maxSplits: 1)
+            if kv.count == 2 { dict[String(kv[0])] = String(kv[1]) }
+        }
+        if let hold = dict["hold"] {
+            let pieces = hold.split(separator: ":")
+            dict["hold"] = pieces.first.map(String.init) ?? "off"
+            if pieces.count > 1 { dict["holdLeft"] = String(pieces[1]) }
+        }
+        return dict
+    }
+
+    private func parseStatus(_ line: String) -> [String: String] {
+        var dict: [String: String] = [:]
+        for part in line.split(separator: " ") {
+            let kv = part.split(separator: "=", maxSplits: 1)
+            if kv.count == 2 { dict[String(kv[0])] = String(kv[1]) }
+        }
+        if let hold = dict["hold"] {
+            let pieces = hold.split(separator: ":")
+            dict["hold"] = pieces.first.map(String.init) ?? "off"
+            if pieces.count > 1 { dict["holdLeft"] = String(pieces[1]) }
+        }
+        return dict
+    }
+
+    private func handleStateLine(_ raw: String, peripheral: CBPeripheral) {
+        let line = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if line == "END" {
+            log("板子事件拉取完成（\(boardEvents.count) 条）")
+            return
+        }
+        if line.hasPrefix("ST") {
+            boardStatusLine = line
+            boardStatus = parseStatus(line)
+        } else if line.hasPrefix("EV") {
+            boardEvents.append(line)
+            if boardEvents.count > 200 {
+                boardEvents.removeFirst(boardEvents.count - 200)
+            }
+        }
+        stateReads += 1
+        if stateReads < 80, let characteristic = stateCharacteristic {
+            peripheral.readValue(for: characteristic)
+        }
+    }
+
+    // MARK: - RSSI 采样
+
+    private func startSampler() {
+        guard sampler == nil else { return }
+        sampler = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+            guard let self, let rssi = self.lastRSSI, self.connected else { return }
+            self.samples.append(Sample(at: Date(), rssi: rssi))
+            if self.samples.count > 300 {
+                self.samples.removeFirst(self.samples.count - 300)
+            }
+        }
+    }
+
+    private func stopSampler() {
+        sampler?.invalidate()
+        sampler = nil
+    }
+
+    // MARK: - 日志与导出
+
+    private lazy var logURL: URL = {
+        let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        return dir.appendingPathComponent("proximity-log.txt")
+    }()
+
+    func log(_ text: String) {
+        let entry = LogEntry(at: Date(), text: text)
+        logs.append(entry)
+        if logs.count > 500 {
+            logs.removeFirst(logs.count - 500)
+        }
+        appendToFile(entry)
+    }
+
+    private func appendToFile(_ entry: LogEntry) {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "MM-dd HH:mm:ss"
+        let line = "\(formatter.string(from: entry.at)) \(entry.text)\n"
+        guard let data = line.data(using: .utf8) else { return }
+
+        let manager = FileManager.default
+        if let attributes = try? manager.attributesOfItem(atPath: logURL.path),
+           let size = attributes[.size] as? Int, size > 512 * 1024 {
+            try? manager.removeItem(at: logURL)
+        }
+        if !manager.fileExists(atPath: logURL.path) {
+            manager.createFile(atPath: logURL.path, contents: nil)
+        }
+        if let handle = try? FileHandle(forWritingTo: logURL) {
+            defer { try? handle.close() }
+            _ = try? handle.seekToEnd()
+            try? handle.write(contentsOf: data)
+        }
+    }
+
+    /// 导出一份合并报告，交给系统分享面板
+    func exportLog() -> URL? {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyyMMdd-HHmm"
+        let name = "接近钥匙日志-\(formatter.string(from: Date())).txt"
+        let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        let url = dir.appendingPathComponent(name)
+
+        var text = ""
+        text += "生成时间 \(Date())\n"
+        text += "阈值 \(threshold) dBm / 已连接 \(connected ? "是" : "否") / 板子认证 \(isAuthorized ? "是" : "否")\n"
+        text += "板子参数 \(boardParams)\n"
+        text += "板子状态 \(boardStatusLine)\n\n"
+
+        text += "==== 板子事件 ====\n"
+        for line in boardEvents { text += line + "\n" }
+
+        text += "\n==== RSSI 采样（连接期间，每秒）====\n"
+        let stamp = DateFormatter()
+        stamp.dateFormat = "HH:mm:ss"
+        for sample in samples {
+            text += "\(stamp.string(from: sample.at)) \(sample.rssi)\n"
+        }
+
+        text += "\n==== App 日志 ====\n"
+        let logFormatter = DateFormatter()
+        logFormatter.dateFormat = "MM-dd HH:mm:ss"
+        for entry in logs {
+            text += "\(logFormatter.string(from: entry.at)) \(entry.text)\n"
+        }
+
+        do {
+            try text.write(to: url, atomically: true, encoding: .utf8)
+            return url
+        } catch {
+            log("导出失败：\(error.localizedDescription)")
+            return nil
+        }
     }
 
     // MARK: - 看门狗
@@ -174,7 +394,6 @@ final class ProximityKeyModel: NSObject, ObservableObject {
         let now = Date()
         guard enabled, central.state == .poweredOn else { return }
 
-        // 以系统真实链路状态为准，纠正 UI（恢复会话后最容易出现两者不一致）
         if let current = target {
             if current.state == .connected {
                 if !connected {
@@ -192,7 +411,6 @@ final class ProximityKeyModel: NSObject, ObservableObject {
             connected = false
         }
 
-        // 卡在 connecting 超过 15 秒：取消掉重来，否则会一直占着 target
         if let current = target, current.state == .connecting,
            now.timeIntervalSince(lastConnectAttempt) > 15 {
             log("连接超时，取消并重新扫描")
@@ -203,7 +421,6 @@ final class ProximityKeyModel: NSObject, ObservableObject {
             return
         }
 
-        // 扫描标志还是 true，但早就没有发现事件：这就是「假活」，只能硬重启
         if !central.isScanning {
             restartScan(reason: "看门狗·扫描已停")
             return
@@ -213,22 +430,18 @@ final class ProximityKeyModel: NSObject, ObservableObject {
             restartScan(reason: "看门狗·45 秒无广播")
         }
     }
-
-    // MARK: - 日志
-
-    func log(_ text: String) {
-        let entry = LogEntry(at: Date(), text: text)
-        logs.append(entry)
-        if logs.count > 300 {
-            logs.removeFirst(logs.count - 300)
-        }
-    }
 }
 
 struct LogEntry: Identifiable {
     let id = UUID()
     let at: Date
     let text: String
+}
+
+struct Sample: Identifiable {
+    let id = UUID()
+    let at: Date
+    let rssi: Int
 }
 
 // MARK: - CBCentralManagerDelegate
@@ -270,8 +483,8 @@ extension ProximityKeyModel: CBCentralManagerDelegate {
             connected = true
             lastEvent = "已恢复连接"
             log("系统恢复会话：链路已连接 \(first.identifier.uuidString)")
-            // 不会重发 didConnect，服务发现要自己补上（顺带完成认证写入）
             first.discoverServices([Self.serviceUUID])
+            startSampler()
         case .connecting:
             lastEvent = "正在重连"
             log("系统恢复会话：连接中 \(first.identifier.uuidString)")
@@ -291,7 +504,6 @@ extension ProximityKeyModel: CBCentralManagerDelegate {
         let rssi = RSSI.intValue
         lastDiscoverAt = Date()
 
-        // 广播频率很高，RSSI 抖动 1~2 dB 没必要刷新 UI；时间戳也按 2 秒节流
         if lastRSSI == nil || abs((lastRSSI ?? 0) - rssi) >= 3 {
             lastRSSI = rssi
         }
@@ -299,11 +511,11 @@ extension ProximityKeyModel: CBCentralManagerDelegate {
             lastSeenAt = Date()
         }
 
-        // 广播能传几十米，必须靠门限判断真实远近，否则人在小区门口就解锁了
-        guard rssi >= threshold else { return }
-        // 防抖：刚失败过的设备 3 秒内不重复发起连接
-        guard Date().timeIntervalSince(lastConnectAttempt) > 3 else { return }
+        // 已经连着就只更新信号，不要重复发起连接
         if let current = target, current.state != .disconnected { return }
+
+        guard rssi >= threshold else { return }
+        guard Date().timeIntervalSince(lastConnectAttempt) > 3 else { return }
 
         lastConnectAttempt = Date()
         target = peripheral
@@ -316,9 +528,10 @@ extension ProximityKeyModel: CBCentralManagerDelegate {
         connected = true
         lastEvent = "已连接，等待认证"
         log("已连接 \(peripheral.identifier.uuidString)")
-        // 连上就停扫，省电，也避免重复发现把自己从连接里拽出来
-        if central.isScanning { central.stopScan() }
+        // 连接期间继续扫描：一是保持「最近信号」鲜活，二是给距离校准提供采样。
+        // 已连接时 didDiscover 会直接返回，不会重复发起连接。
         peripheral.discoverServices([Self.serviceUUID])
+        startSampler()
     }
 
     func centralManager(_ central: CBCentralManager,
@@ -334,10 +547,12 @@ extension ProximityKeyModel: CBCentralManagerDelegate {
         connected = false
         target = nil
         authCharacteristic = nil
+        cfgCharacteristic = nil
+        stateCharacteristic = nil
+        stopSampler()
         lastEvent = "连接断开（推定已远离）"
         lastConnectAttempt = Date()
         log("断开：\(error?.localizedDescription ?? "正常断开")")
-        // 断开后必须真正重启扫描，否则会一直停在「未连接」等人手动切开关
         if enabled { restartScan(reason: "断开后重扫") }
     }
 }
@@ -356,7 +571,7 @@ extension ProximityKeyModel: CBPeripheralDelegate {
             log("未发现目标服务，仅凭连接触发")
             return
         }
-        peripheral.discoverCharacteristics([Self.authUUID], for: service)
+        peripheral.discoverCharacteristics([Self.authUUID, Self.cfgUUID, Self.stateUUID], for: service)
     }
 
     func peripheral(_ peripheral: CBPeripheral,
@@ -366,12 +581,17 @@ extension ProximityKeyModel: CBPeripheralDelegate {
             log("发现特征失败：\(error.localizedDescription)")
             return
         }
-        guard let characteristic = service.characteristics?.first(where: { $0.uuid == Self.authUUID }) else {
+        let characteristics = service.characteristics ?? []
+        authCharacteristic = characteristics.first { $0.uuid == Self.authUUID }
+        cfgCharacteristic = characteristics.first { $0.uuid == Self.cfgUUID }
+        stateCharacteristic = characteristics.first { $0.uuid == Self.stateUUID }
+        log("特征就绪：认证 \(authCharacteristic != nil ? "有" : "无")／参数 \(cfgCharacteristic != nil ? "有" : "无")／状态 \(stateCharacteristic != nil ? "有" : "无")")
+
+        guard let characteristic = authCharacteristic else {
             lastEvent = "已连接（无认证特征，仅凭连接触发）"
             log("目标服务内没有认证特征，跳过认证")
             return
         }
-        authCharacteristic = characteristic
 
         guard let data = secret.data(using: .utf8), !data.isEmpty else {
             lastEvent = "已连接（未配置密钥，跳过认证）"
@@ -386,11 +606,37 @@ extension ProximityKeyModel: CBPeripheralDelegate {
                     didWriteValueFor characteristic: CBCharacteristic,
                     error: Error?) {
         if let error = error {
-            lastEvent = "认证写入失败"
-            log("认证写入失败：\(error.localizedDescription)")
-        } else {
+            if characteristic.uuid == Self.authUUID {
+                lastEvent = "认证写入失败"
+                log("认证写入失败：\(error.localizedDescription)")
+            } else {
+                log("写入失败：\(error.localizedDescription)")
+            }
+            return
+        }
+
+        if characteristic.uuid == Self.authUUID {
             lastEvent = "已连接并认证"
             log("认证写入成功")
+            refreshBoard()
+            drainBoardEvents()
+        } else if characteristic.uuid == Self.cfgUUID {
+            refreshBoard()
+            drainBoardEvents()
+        }
+    }
+
+    func peripheral(_ peripheral: CBPeripheral,
+                    didUpdateValueFor characteristic: CBCharacteristic,
+                    error: Error?) {
+        guard error == nil, let data = characteristic.value,
+              let text = String(data: data, encoding: .utf8) else { return }
+
+        if characteristic.uuid == Self.cfgUUID {
+            boardParams = parseParams(text)
+            log("板子参数：\(text)")
+        } else if characteristic.uuid == Self.stateUUID {
+            handleStateLine(text, peripheral: peripheral)
         }
     }
 }
