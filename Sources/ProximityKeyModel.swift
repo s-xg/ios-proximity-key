@@ -25,9 +25,12 @@ final class ProximityKeyModel: NSObject, ObservableObject {
     private static let kEnabled = "enabled"
     private static let kThreshold = "threshold"
     private static let kSecret = "secret"
+    /// 板子的 peripheral identifier：有了它就不再依赖扫描，直接发持久连接请求
+    private static let kIdentifier = "boardIdentifier"
 
     private var central: CBCentralManager!
     private var target: CBPeripheral?
+    private var savedIdentifier: UUID?
     private var authCharacteristic: CBCharacteristic?
     private var cfgCharacteristic: CBCharacteristic?
     private var stateCharacteristic: CBCharacteristic?
@@ -98,6 +101,9 @@ final class ProximityKeyModel: NSObject, ObservableObject {
         enabled = defaults.bool(forKey: Self.kEnabled)
         threshold = defaults.integer(forKey: Self.kThreshold)
         secret = defaults.string(forKey: Self.kSecret) ?? ""
+        if let raw = defaults.string(forKey: Self.kIdentifier) {
+            savedIdentifier = UUID(uuidString: raw)
+        }
         super.init()
 
         central = CBCentralManager(
@@ -112,8 +118,39 @@ final class ProximityKeyModel: NSObject, ObservableObject {
 
     func startScan(reason: String) {
         guard enabled, central.state == .poweredOn else { return }
-        restartScan(reason: reason)
         startWatchdog()
+        beginPendingConnect(reason: reason)
+    }
+
+    /// 持久连接请求：只要记住过板子的 identifier，就完全不扫描，直接 connect()。
+    /// iOS 的 connect 请求在后台会一直挂着，板子一进入范围就自动建链，
+    /// 这才是「不掏手机」成立的关键——后台扫描会被系统压制到几十秒一个包，connect 不会。
+    private func beginPendingConnect(reason: String) {
+        guard enabled, central.state == .poweredOn else { return }
+
+        if let current = target, current.state != .disconnected { return }
+
+        if let id = savedIdentifier,
+           let peripheral = central.retrievePeripherals(withIdentifiers: [id]).first {
+            target = peripheral
+            peripheral.delegate = self
+            lastConnectAttempt = Date()
+            lastEvent = "等待板子进入范围"
+            log("持久连接请求（\(reason)）\(id.uuidString.prefix(8))")
+            central.connect(peripheral, options: nil)
+            return
+        }
+
+        // 还没记住板子（首次配对，或系统缓存被清）才退回扫描
+        restartScan(reason: reason)
+    }
+
+    private func rememberBoard(_ peripheral: CBPeripheral) {
+        let id = peripheral.identifier
+        guard savedIdentifier != id else { return }
+        savedIdentifier = id
+        UserDefaults.standard.set(id.uuidString, forKey: Self.kIdentifier)
+        log("已记住板子 identifier \(id.uuidString.prefix(8))，之后不再扫描")
     }
 
     private func restartScan(reason: String) {
@@ -148,9 +185,17 @@ final class ProximityKeyModel: NSObject, ObservableObject {
             log("正在连接中，稍候")
             return
         }
-        target = nil
+        if let current = target {
+            central.cancelPeripheralConnection(current)
+            target = nil
+        }
         lastConnectAttempt = .distantPast
-        restartScan(reason: "手动重新扫描")
+        if savedIdentifier == nil, central.state == .poweredOn {
+            // 还没记住板子，只能真扫一次
+            restartScan(reason: "手动重新扫描")
+        } else {
+            beginPendingConnect(reason: "手动重新扫描")
+        }
     }
 
     func stopScanAndDisconnect() {
@@ -180,7 +225,7 @@ final class ProximityKeyModel: NSObject, ObservableObject {
             return
         }
         guard !connected else { return }
-        restartScan(reason: "回到前台")
+        beginPendingConnect(reason: "回到前台")
     }
 
     // MARK: - 会话补齐
@@ -460,28 +505,31 @@ final class ProximityKeyModel: NSObject, ObservableObject {
                 connected = false
                 log("状态校准：链路实际已断开")
             }
-        } else if connected {
-            connected = false
-        }
 
-        if let current = target, current.state == .connecting,
-           now.timeIntervalSince(lastConnectAttempt) > 15 {
-            log("连接超时，取消并重新扫描")
-            central.cancelPeripheralConnection(current)
+            if current.state == .connecting {
+                // iOS 的持久连接请求本身没有超时，会一直挂着等板子出现，这是我们要的。
+                // 只有真的挂死（90 秒毫无进展）才取消重建一次。
+                if now.timeIntervalSince(lastConnectAttempt) > 90 {
+                    log("连接请求挂起 90 秒，取消后重建一次")
+                    central.cancelPeripheralConnection(current)
+                    target = nil
+                    lastConnectAttempt = now
+                    beginPendingConnect(reason: "看门狗·重建连接")
+                }
+                return
+            }
+
+            // 状态是断开但还留着对象：重新挂上持久连接
             target = nil
-            lastConnectAttempt = now
-            restartScan(reason: "连接超时后重扫")
+            beginPendingConnect(reason: "看门狗·重新挂连接")
             return
         }
 
-        if !central.isScanning {
-            restartScan(reason: "看门狗·扫描已停")
-            return
-        }
-        if now.timeIntervalSince(lastDiscoverAt) > 45,
-           now.timeIntervalSince(lastRestartAt) > 30 {
-            restartScan(reason: "看门狗·45 秒无广播")
-        }
+        if connected { connected = false }
+
+        // 还没记住板子时才维护扫描；记住之后一律走持久连接，不再扫描
+        if savedIdentifier == nil, central.isScanning { return }
+        beginPendingConnect(reason: "看门狗")
     }
 }
 
@@ -530,6 +578,7 @@ extension ProximityKeyModel: CBCentralManagerDelegate {
 
         target = first
         first.delegate = self
+        rememberBoard(first)
 
         switch first.state {
         case .connected:
@@ -546,8 +595,9 @@ extension ProximityKeyModel: CBCentralManagerDelegate {
             log("系统恢复会话：连接中 \(first.identifier.uuidString)")
         default:
             lastEvent = "未连接"
-            log("系统恢复会话：恢复时未连接，重新扫描")
-            if enabled { restartScan(reason: "恢复会话时未连接") }
+            log("系统恢复会话：恢复时未连接，重新挂持久连接")
+            rememberBoard(first)
+            if enabled { beginPendingConnect(reason: "恢复会话时未连接") }
         }
     }
 
@@ -568,22 +618,29 @@ extension ProximityKeyModel: CBCentralManagerDelegate {
             lastSeenAt = Date()
         }
 
-        guard rssi >= threshold else { return }
+        // 只要扫到就记下来并连接：远近判定交给板子侧的连接态 RSSI 门控，
+        // 手机这边的广播 RSSI 只用于显示和校准。
+        rememberBoard(peripheral)
+
         guard Date().timeIntervalSince(lastConnectAttempt) > 3 else { return }
 
         lastConnectAttempt = Date()
         target = peripheral
         peripheral.delegate = self
-        log("收到 \(rssi) dBm，达到阈值 \(threshold)，发起连接")
+        log("扫到 \(rssi) dBm，发起持久连接")
         central.connect(peripheral, options: nil)
     }
 
     func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
         connected = true
         lastEvent = "已连接，等待认证"
-        log("已连接 \(peripheral.identifier.uuidString)")
-        // 连接期间继续扫描：一是保持「最近信号」鲜活，二是给距离校准提供采样。
-        // 已连接时 didDiscover 会直接返回，不会重复发起连接。
+        log("已连接 \(peripheral.identifier.uuidString.prefix(8))")
+        rememberBoard(peripheral)
+        // 记住板子之后就不再需要扫描：扫描在后台会被系统压制，还白费电
+        if central.isScanning {
+            central.stopScan()
+            log("停止扫描，改为常驻连接")
+        }
         peripheral.discoverServices([Self.serviceUUID])
         startSampler()
     }
@@ -593,7 +650,11 @@ extension ProximityKeyModel: CBCentralManagerDelegate {
         log("连接失败：\(error?.localizedDescription ?? "未知原因")")
         target = nil
         lastConnectAttempt = Date()
-        if enabled { restartScan(reason: "连接失败后重扫") }
+        guard enabled else { return }
+        // 立刻重发容易打转，隔 3 秒再挂
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
+            self?.beginPendingConnect(reason: "连接失败后重挂")
+        }
     }
 
     func centralManager(_ central: CBCentralManager,
@@ -607,7 +668,12 @@ extension ProximityKeyModel: CBCentralManagerDelegate {
         lastEvent = "连接断开（推定已远离）"
         lastConnectAttempt = Date()
         log("断开：\(error?.localizedDescription ?? "正常断开")")
-        if enabled { restartScan(reason: "断开后重扫") }
+        // 关键：断开后不扫描，直接把持久连接请求重新挂上。
+        // 人走远板子连不上就等在那儿，回头一进范围系统就自动连上，App 全程不用打开。
+        guard enabled else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
+            self?.beginPendingConnect(reason: "断开后重挂")
+        }
     }
 }
 
