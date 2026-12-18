@@ -13,13 +13,13 @@ import Combine
 final class ProximityKeyModel: NSObject, ObservableObject {
 
     /// 与板子约定的私有服务 UUID（NUS 风格，NimBLE 侧容易实现）
-    static let serviceUUID = CBUUID(string: "6E400001-B5A3-F393-E0A9-E50E24DCCA9E")
+    static let serviceUUID = CBUUID(string: "6E400011-B5A3-F393-E0A9-E50E24DCCA9E")
     /// 认证特征：连上后写入预共享密钥，板子校验通过才执行动作
-    static let authUUID = CBUUID(string: "6E400002-B5A3-F393-E0A9-E50E24DCCA9E")
+    static let authUUID = CBUUID(string: "6E400012-B5A3-F393-E0A9-E50E24DCCA9E")
     /// 参数与命令：读明文参数；写参数/临时禁用/钥匙授权
-    static let cfgUUID = CBUUID(string: "6E400003-B5A3-F393-E0A9-E50E24DCCA9E")
+    static let cfgUUID = CBUUID(string: "6E400013-B5A3-F393-E0A9-E50E24DCCA9E")
     /// 状态与事件：读一次给一条，读到 END
-    static let stateUUID = CBUUID(string: "6E400004-B5A3-F393-E0A9-E50E24DCCA9E")
+    static let stateUUID = CBUUID(string: "6E400014-B5A3-F393-E0A9-E50E24DCCA9E")
 
     private static let restoreID = "dev.sxg.proximitykey.central"
     private static let kEnabled = "enabled"
