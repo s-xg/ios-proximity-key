@@ -1,159 +1,276 @@
 import SwiftUI
 
+// MARK: - 主题
+
+enum Theme {
+    static let bg = Color(red: 0.035, green: 0.05, blue: 0.09)
+    static let cardTop = Color(red: 0.09, green: 0.13, blue: 0.22)
+    static let cardBottom = Color(red: 0.04, green: 0.07, blue: 0.13)
+    static let cyan = Color(red: 0.20, green: 0.86, blue: 0.86)
+    static let orange = Color(red: 1.00, green: 0.58, blue: 0.22)
+}
+
+// MARK: - 根容器：四个 Tab
+
 struct ContentView: View {
     @ObservedObject var model: ProximityKeyModel
-    @StateObject private var calibrator = DistanceCalibrator()
-    @State private var exportURL: URL?
-    @State private var showCalibration = false
 
-    private var boardThresholdText: String {
-        let u = model.boardParams["urssi"] ?? "—"
-        let l = model.boardParams["lrssi"] ?? "—"
-        return "\(u) / \(l) dBm"
+    var body: some View {
+        TabView {
+            StatusView(model: model)
+                .tabItem { Label("状态", systemImage: "key.fill") }
+
+            ModulesView(model: model)
+                .tabItem { Label("模块", systemImage: "square.stack.3d.up.fill") }
+
+            RecordsView(model: model)
+                .tabItem { Label("记录", systemImage: "waveform.path.ecg") }
+
+            SettingsView(model: model)
+                .tabItem { Label("设置", systemImage: "gearshape.fill") }
+        }
+        .onAppear { model.appDidBecomeActive() }
+    }
+}
+
+// MARK: - 状态页
+
+struct StatusView: View {
+    @ObservedObject var model: ProximityKeyModel
+
+    private var unlock: Int { Int(model.boardParams["urssi"] ?? "") ?? -85 }
+    private var lock: Int { Int(model.boardParams["lrssi"] ?? "") ?? -98 }
+    private var rssi: Int? {
+        guard let raw = model.boardStatus["rssi"], let value = Int(raw), value < 0 else { return nil }
+        return value
+    }
+    private var isConnected: Bool { model.connected }
+    private var armed: Bool { model.boardStatus["gate"] == "1" }
+    private var opened: Bool { model.boardStatus["opened"] == "1" }
+
+    private var title: String {
+        if !isConnected { return "未连接" }
+        if opened { return "已解锁" }
+        if armed { return "待命中" }
+        return "已连接"
+    }
+
+    private var subtitle: String {
+        if !isConnected { return "等待板子进入范围" }
+        if opened { return "车门已开 · 上车即可" }
+        if armed { return "等你靠近 · 车已上锁" }
+        return "正在认证"
+    }
+
+    private var accent: Color {
+        if !isConnected { return Color.white.opacity(0.45) }
+        if opened { return Theme.cyan }
+        return Color.green
     }
 
     var body: some View {
-        NavigationView {
-            Form {
-                Section {
-                    Toggle("启用接近判定", isOn: $model.enabled)
+        ZStack {
+            Theme.bg.ignoresSafeArea()
 
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack {
-                            Text("板子解锁 / 锁车阈值")
-                            Spacer()
-                            Text(boardThresholdText)
-                                .monospacedDigit()
-                                .foregroundColor(.secondary)
-                        }
-                        if let raw = model.boardStatus["rssi"], let value = Int(raw), value < 0 {
-                            HStack {
-                                Text("当前连接信号")
-                                Spacer()
-                                Text("\(value) dBm")
-                                    .monospacedDigit()
-                                    .foregroundColor(.blue)
-                            }
-                        }
-                        Text("远近由板子判定：连上只代表到附近了，板子每秒读一次连接信号，达到解锁阈值才开门。在「板子设置 → 自动解锁 / 锁车距离」里调。")
-                            .font(.caption2)
-                            .foregroundColor(.secondary)
-                    }
-
-                    Button {
-                        showCalibration.toggle()
-                    } label: {
-                        HStack {
-                            Text("距离校准")
-                            Spacer()
-                            Text(calibrator.isUsable ? "已完成" : "未校准")
-                                .foregroundColor(.secondary)
-                            Image(systemName: "chevron.right")
-                                .font(.caption)
-                                .foregroundColor(.secondary)
-                        }
-                    }
-                    if showCalibration {
-                        Text("校准面板在下方展开")
-                            .font(.caption2)
-                            .foregroundColor(.secondary)
-                    }
-                } header: {
-                    Text("识别")
-                } footer: {
-                    Text("实测调法：走到车门外，记下「当前连接信号」，把解锁阈值设成它再放宽 3~5 dB；锁车阈值比解锁阈值低 12~18 dB。")
+            ScrollView {
+                VStack(spacing: 16) {
+                    header
+                    statusCard
+                    distanceBlock
+                    masterSwitch
+                    moduleSummary
+                    Text("本 App 必须常驻后台。请勿从多任务界面上滑划掉，强杀后系统不会再恢复蓝牙。")
+                        .font(.caption2)
+                        .foregroundColor(.white.opacity(0.3))
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 24)
+                        .padding(.top, 4)
+                        .padding(.bottom, 24)
                 }
-
-                if showCalibration {
-                    CalibrationView(calibrator: calibrator,
-                                    threshold: model.threshold,
-                                    currentRSSI: model.lastRSSI,
-                                    isConnected: model.connected)
-                }
-
-                Section("状态") {
-                    statusRow("蓝牙", model.bluetoothState)
-                    statusRow("连接", model.connected ? "已连接" : "未连接",
-                              tone: model.connected ? .green : .secondary)
-                    statusRow("认证", model.isAuthorized ? "已认证" : "未认证",
-                              tone: model.isAuthorized ? .green : .orange)
-                    statusRow("最近信号", model.lastRSSI.map { "\($0) dBm" } ?? "—")
-                    statusRow("最近收到", model.lastSeenText)
-                    statusRow("事件", model.lastEvent)
-                }
-
-                Section {
-                    NavigationLink {
-                        BoardConfigView(model: model)
-                    } label: {
-                        HStack {
-                            Text("板子设置")
-                            Spacer()
-                            Text(model.boardStatus["fw"] ?? "参数·状态·钥匙")
-                                .foregroundColor(.secondary)
-                        }
-                    }
-                    Button("立即重新扫描") { model.forceRescan() }
-                } footer: {
-                    Text("板子设置里可以在线改延时、功率、提示音，做临时禁用，还能给你的家人授权第二把钥匙——都不用再刷固件。")
-                }
-
-                Section {
-                    TextField("预共享密钥（可选）", text: $model.secret)
-                        .textInputAutocapitalization(.never)
-                        .disableAutocorrection(true)
-                } header: {
-                    Text("认证")
-                } footer: {
-                    Text("连接建立后把这段密钥写到板子，板子校验通过才执行动作。主钥匙默认 QCBY-PROX-2E4BC6。")
-                }
-
-                Section {
-                    Text("这个 App 必须常驻后台才能工作。请勿从多任务界面上滑划掉它——一旦被强杀，系统会丢弃全部蓝牙会话，靠近车时不会解锁，也不会有任何提示。")
-                        .font(.footnote)
-                        .foregroundColor(.secondary)
-                }
-
-                Section {
-                    if model.logs.isEmpty {
-                        Text("暂无记录").foregroundColor(.secondary)
-                    } else {
-                        ForEach(Array(model.logs.suffix(60).reversed())) { entry in
-                            HStack(alignment: .top, spacing: 8) {
-                                Text(entry.at, style: .time)
-                                    .font(.caption2)
-                                    .foregroundColor(.secondary)
-                                    .frame(width: 62, alignment: .leading)
-                                Text(entry.text)
-                                    .font(.caption)
-                                    .fixedSize(horizontal: false, vertical: true)
-                            }
-                        }
-                    }
-
-                    Button("生成日志文件") { exportURL = model.exportLog() }
-                    if let url = exportURL {
-                        ShareLink(item: url) { Text("分享日志（含板子事件与信号采样）") }
-                    }
-                } header: {
-                    Text("日志")
-                } footer: {
-                    Text("日志文件包含 App 记录、板子事件流和连接期间的 RSSI 采样，排查「为什么没解锁」「到底多远断的」直接把它发出来。")
-                }
+                .padding(.horizontal, 16)
+                .padding(.top, 8)
             }
-            .navigationTitle("车辆接近钥匙")
-            .navigationBarTitleDisplayMode(.inline)
         }
-        .navigationViewStyle(.stack)
     }
 
-    private func statusRow(_ key: String, _ value: String, tone: Color = .secondary) -> some View {
-        HStack(alignment: .firstTextBaseline) {
-            Text(key)
+    private var header: some View {
+        HStack {
+            Text("车辆接近钥匙")
+                .font(.headline)
+                .foregroundColor(.white)
             Spacer()
-            Text(value)
-                .foregroundColor(tone)
-                .multilineTextAlignment(.trailing)
+            HStack(spacing: 5) {
+                Circle()
+                    .fill(isConnected ? Color.green : Color.white.opacity(0.3))
+                    .frame(width: 7, height: 7)
+                Text(isConnected ? "已连接" : "未连接")
+                    .font(.caption)
+                    .foregroundColor(.white.opacity(0.55))
+            }
+        }
+        .padding(.top, 4)
+    }
+
+    private var statusCard: some View {
+        VStack(spacing: 14) {
+            Image(systemName: "car.fill")
+                .font(.system(size: 62, weight: .ultraLight))
+                .foregroundColor(.white.opacity(0.92))
+                .padding(.top, 22)
+
+            Text(title)
+                .font(.system(size: 30, weight: .semibold))
+                .foregroundColor(.white)
+
+            Text(subtitle)
+                .font(.footnote)
+                .foregroundColor(.white.opacity(0.45))
+                .padding(.bottom, 24)
+        }
+        .frame(maxWidth: .infinity)
+        .background(
+            LinearGradient(colors: [Theme.cardTop, Theme.cardBottom],
+                           startPoint: .topLeading, endPoint: .bottomTrailing)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 22, style: .continuous)
+                .stroke(Color.white.opacity(0.07), lineWidth: 1)
+        )
+    }
+
+    private var distanceBlock: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("距离")
+                    .font(.caption)
+                    .foregroundColor(.white.opacity(0.5))
+                Spacer()
+                Text(rssi.map { "\($0) dBm" } ?? "—")
+                    .font(.caption)
+                    .monospacedDigit()
+                    .foregroundColor(accent)
+            }
+
+            DistanceBar(rssi: rssi, unlock: unlock, lock: lock)
+
+            HStack {
+                label("解锁", String(unlock), Theme.cyan)
+                Spacer()
+                label("锁车", String(lock), Theme.orange)
+            }
+        }
+        .padding(16)
+        .background(Color.white.opacity(0.05))
+        .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+    }
+
+    private func label(_ name: String, _ value: String, _ color: Color) -> some View {
+        HStack(spacing: 6) {
+            Circle().fill(color).frame(width: 6, height: 6)
+            Text("\(name) \(value)")
+                .font(.caption2)
+                .monospacedDigit()
+                .foregroundColor(.white.opacity(0.55))
+        }
+    }
+
+    private var masterSwitch: some View {
+        HStack {
+            VStack(alignment: .leading, spacing: 3) {
+                Text("自动解锁 / 锁车")
+                    .foregroundColor(.white)
+                Text(model.enabled ? "已启用 · 后台常驻" : "已停用")
+                    .font(.caption2)
+                    .foregroundColor(.white.opacity(0.4))
+            }
+            Spacer()
+            Toggle("", isOn: $model.enabled)
+                .labelsHidden()
+                .tint(Theme.cyan)
+        }
+        .padding(16)
+        .background(Color.white.opacity(0.05))
+        .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+    }
+
+    private var moduleSummary: some View {
+        let mask = Int(model.boardParams["mod"] ?? "") ?? 3
+        let prox = (mask & 1) != 0
+        let radar = (mask & 2) != 0
+        return HStack(spacing: 8) {
+            chip("接近钥匙", on: prox)
+            chip("人体雷达", on: radar)
+            Spacer()
+        }
+    }
+
+    private func chip(_ name: String, on: Bool) -> some View {
+        Text(name)
+            .font(.caption2)
+            .foregroundColor(on ? Theme.cyan : Color.white.opacity(0.28))
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(Color.white.opacity(on ? 0.09 : 0.04))
+            .clipShape(Capsule())
+    }
+}
+
+// MARK: - 距离刻度条
+
+struct DistanceBar: View {
+    let rssi: Int?
+    let unlock: Int
+    let lock: Int
+
+    private func pos(_ value: Int) -> CGFloat {
+        let clamped = min(max(value, -100), -40)
+        return CGFloat(clamped + 100) / 60.0
+    }
+
+    var body: some View {
+        VStack(spacing: 7) {
+            GeometryReader { geo in
+                let w = geo.size.width
+                ZStack(alignment: .leading) {
+                    Capsule()
+                        .fill(Color.white.opacity(0.10))
+                        .frame(height: 4)
+
+                    Rectangle()
+                        .fill(Theme.cyan.opacity(0.25))
+                        .frame(width: max(0, w - pos(unlock) * w), height: 4)
+                        .offset(x: pos(unlock) * w)
+
+                    Rectangle()
+                        .fill(Theme.orange)
+                        .frame(width: 2, height: 13)
+                        .offset(x: pos(lock) * w - 1)
+
+                    Rectangle()
+                        .fill(Theme.cyan)
+                        .frame(width: 2, height: 15)
+                        .offset(x: pos(unlock) * w - 1)
+
+                    if let value = rssi {
+                        Circle()
+                            .fill(Color.white)
+                            .frame(width: 9, height: 9)
+                            .shadow(color: Theme.cyan.opacity(0.9), radius: 6)
+                            .offset(x: pos(value) * w - 4.5)
+                    }
+                }
+                .frame(height: 16)
+            }
+            .frame(height: 16)
+
+            HStack {
+                Text("远")
+                Spacer()
+                Text("近")
+            }
+            .font(.system(size: 9))
+            .foregroundColor(.white.opacity(0.25))
         }
     }
 }
