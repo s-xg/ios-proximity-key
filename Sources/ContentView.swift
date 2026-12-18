@@ -6,11 +6,10 @@ struct ContentView: View {
     @State private var exportURL: URL?
     @State private var showCalibration = false
 
-    private var thresholdBinding: Binding<Double> {
-        Binding(
-            get: { Double(model.threshold) },
-            set: { model.threshold = Int($0.rounded()) }
-        )
+    private var boardThresholdText: String {
+        let u = model.boardParams["urssi"] ?? "—"
+        let l = model.boardParams["lrssi"] ?? "—"
+        return "\(u) / \(l) dBm"
     }
 
     var body: some View {
@@ -21,23 +20,24 @@ struct ContentView: View {
 
                     VStack(alignment: .leading, spacing: 6) {
                         HStack {
-                            Text("连接阈值")
+                            Text("板子解锁 / 锁车阈值")
                             Spacer()
-                            Text("\(model.threshold) dBm")
+                            Text(boardThresholdText)
                                 .monospacedDigit()
                                 .foregroundColor(.secondary)
                         }
-                        Slider(value: thresholdBinding, in: -95 ... -50, step: 1)
-                        HStack {
-                            Text("−95 更近才触发").font(.caption2).foregroundColor(.secondary)
-                            Spacer()
-                            Text("−50 更远就触发").font(.caption2).foregroundColor(.secondary)
+                        if let raw = model.boardStatus["rssi"], let value = Int(raw), value < 0 {
+                            HStack {
+                                Text("当前连接信号")
+                                Spacer()
+                                Text("\(value) dBm")
+                                    .monospacedDigit()
+                                    .foregroundColor(.blue)
+                            }
                         }
-                        if let meters = calibrator.meters(forThreshold: model.threshold) {
-                            Text(String(format: "≈ %.1f 米解锁（±0.8 米，基于你的三点校准）", meters))
-                                .font(.caption)
-                                .foregroundColor(.green)
-                        }
+                        Text("远近由板子判定：连上只代表到附近了，板子每秒读一次连接信号，达到解锁阈值才开门。在「板子设置 → 自动解锁 / 锁车距离」里调。")
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
                     }
 
                     Button {
@@ -61,7 +61,7 @@ struct ContentView: View {
                 } header: {
                     Text("识别")
                 } footer: {
-                    Text("广播能传几十米，所以必须靠门限判断真实远近。实测调法：人站到车门外，看下面「最近信号」，把阈值设在那个读数再放宽 5~8 dB。")
+                    Text("实测调法：走到车门外，记下「当前连接信号」，把解锁阈值设成它再放宽 3~5 dB；锁车阈值比解锁阈值低 12~18 dB。")
                 }
 
                 if showCalibration {

@@ -14,6 +14,10 @@ struct BoardConfigView: View {
     @State private var gapMs = 2000
     @State private var txDBM = 0
     @State private var notify = 0
+    @State private var unlockRSSI = -72
+    @State private var lockRSSI = -88
+    @State private var unlockSamples = 3
+    @State private var lockSamples = 5
     @State private var newKeySlot = 2
     @State private var newKeyValue = ""
     @State private var confirmReset = false
@@ -73,6 +77,39 @@ struct BoardConfigView: View {
                 Text("板子参数")
             } footer: {
                 Text("改完点下面的「保存到板子」。只有主钥匙能改这些值。")
+            }
+
+            Section {
+                HStack {
+                    Text("当前连接信号")
+                    Spacer()
+                    Text(liveRSSIText)
+                        .monospacedDigit()
+                        .foregroundColor(liveRSSIColor)
+                }
+                HStack {
+                    Text("判定状态")
+                    Spacer()
+                    Text(gateText)
+                        .foregroundColor(openText == "已自动开锁" ? .green : .secondary)
+                }
+                stepper("解锁阈值（越接近 0 越要求近）", value: $unlockRSSI,
+                        range: -95 ... -40, unit: "dBm",
+                        note: "连接 RSSI 大于等于这个值，连续够次数就解锁")
+                stepper("锁车阈值（越负越晚锁）", value: $lockRSSI,
+                        range: -100 ... -50, unit: "dBm",
+                        note: "连接 RSSI 小于等于这个值，连续够次数就锁车")
+                stepper("解锁采样次数", value: $unlockSamples, range: 1 ... 10, unit: "次",
+                        note: "连续达标几次才动手，防走动途中误触发；次数越多越稳也越慢")
+                stepper("锁车采样次数", value: $lockSamples, range: 1 ... 20, unit: "次",
+                        note: "同上，锁车一般可给到 5 次以上")
+                Text("两个阈值之间是迟滞区（当前 −\(abs(unlockRSSI)) 到 −\(abs(lockRSSI))），在这一段里来回走不会反复开关门。板子每秒读一次连接信号。")
+                    .font(.caption2)
+                    .foregroundColor(.secondary)
+            } header: {
+                Text("自动解锁 / 锁车距离")
+            } footer: {
+                Text("实测建议：把开锁瞬间的「当前连接信号」记下来，解锁阈值设成它 +3~5 dBm 余量；锁车阈值比解锁阈值再低 12~18 dBm。")
             }
 
             Section {
@@ -191,6 +228,27 @@ struct BoardConfigView: View {
         }
     }
 
+    private var liveRSSIText: String {
+        guard let raw = model.boardStatus["rssi"], let value = Int(raw), value < 0 else { return "—" }
+        return "\(value) dBm"
+    }
+
+    private var liveRSSIColor: Color {
+        guard let raw = model.boardStatus["rssi"], let value = Int(raw), value < 0 else { return .secondary }
+        return value >= unlockRSSI ? .green : (value <= lockRSSI ? .orange : .blue)
+    }
+
+    private var gateText: String {
+        switch model.boardStatus["gate"] {
+        case "1": return openText
+        default: return model.boardStatus["opened"] == "1" ? openText : "未待命"
+        }
+    }
+
+    private var openText: String {
+        model.boardStatus["opened"] == "1" ? "已自动开锁" : "待命中，等人靠近"
+    }
+
     private func syncFromBoard() {
         let params = model.boardParams
         guard !params.isEmpty else { return }
@@ -199,14 +257,25 @@ struct BoardConfigView: View {
         if let value = Int(params["fgap"] ?? "") { gapMs = value }
         if let value = Int(params["tx"] ?? "") { txDBM = value }
         if let value = Int(params["notify"] ?? "") { notify = value }
+        if let value = Int(params["urssi"] ?? "") { unlockRSSI = value }
+        if let value = Int(params["lrssi"] ?? "") { lockRSSI = value }
+        if let value = Int(params["usamp"] ?? "") { unlockSamples = value }
+        if let value = Int(params["lsamp"] ?? "") { lockSamples = value }
         preempt = params["preempt"] != "0"
         lockFollow = params["lfollow"] != "0"
     }
 
     private func save() {
+        // 阈值顺序纠正：解锁阈值必须比锁车阈值更接近 0，否则迟滞区消失会抖动
+        var u = unlockRSSI
+        var l = lockRSSI
+        if u <= l { u = min(-40, l + 6) }
+        if l >= u { l = max(-100, u - 6) }
+
         let command = "grace=\(graceSec * 1000);depart=\(departSec * 1000);"
             + "preempt=\(preempt ? 1 : 0);lfollow=\(lockFollow ? 1 : 0);"
-            + "fgap=\(gapMs);tx=\(txDBM);notify=\(notify);save=1"
+            + "fgap=\(gapMs);tx=\(txDBM);notify=\(notify);"
+            + "urssi=\(u);lrssi=\(l);usamp=\(unlockSamples);lsamp=\(lockSamples);save=1"
         model.writeConfig(command)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
             model.refreshBoard()
